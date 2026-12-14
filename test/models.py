@@ -87,6 +87,30 @@ class MorsePairDriver(TaskDriver):
         return H
 
 
+class SetupEnvMorseDriver(MorsePairDriver):
+    """
+        MorsePairDriver that refuses to compute until setup_env has run in the
+        current copy, and forgets that it ran when pickled, like a driver
+        whose potential can't be pickled and has to be rebuilt on each worker.
+    """
+    def __init__(self, natoms:int) -> None:
+        super().__init__(natoms)
+        self._ready = False
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state["_ready"] = False
+        return state
+
+    def setup_env(self) -> None:
+        self._ready = True
+
+    def _pair_terms(self, geom):
+        if not self._ready:
+            raise RuntimeError("setup_env was not called before computing")
+        return super()._pair_terms(geom)
+
+
 class CH5VBMMDriver(TaskDriver):
     """
         CH5_VBMM_CBG_2009 called directly with the atom order its Fortran

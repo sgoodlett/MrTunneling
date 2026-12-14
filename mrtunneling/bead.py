@@ -117,7 +117,12 @@ class Bead():
 
     @energy.setter
     def energy(self, energy_fxn:Callable[[Molecule],float]) -> None:
-        self._V = energy_fxn(self.mol)
+        # Assigning a function evaluates it at this bead's geometry
+        self.set_energy(energy_fxn(self.mol))
+
+    def set_energy(self, V:float) -> None:
+        # Store an energy that was already computed for this bead's geometry
+        self._V = V
         self.has_V = True
 
     @property
@@ -129,8 +134,13 @@ class Bead():
 
     @gradient.setter
     def gradient(self, grad_fxn:Callable[[Molecule],np.ndarray]) -> None:
-        g = grad_fxn(self.mol)
-        if len(g.flatten()) != len(self):
+        # Assigning a function evaluates it at this bead's geometry
+        self.set_gradient(grad_fxn(self.mol))
+
+    def set_gradient(self, g:np.ndarray) -> None:
+        # Store a gradient that was already computed for this bead's geometry
+        g = np.asarray(g)
+        if g.size != len(self):
             raise ValueError("Computed gradient length does not match Bead molecule.")
         # Electronic structure programs typically keep the gradient as an (N,3) array.
         #   We want it flat.
@@ -146,8 +156,13 @@ class Bead():
 
     @hessian.setter
     def hessian(self, hess_fxn:Callable[[Molecule],np.ndarray]) -> None:
-        h = hess_fxn(self.mol)
-        if h.shape[0] != len(self) or h.shape[1] != len(self):
+        # Assigning a function evaluates it at this bead's geometry
+        self.set_hessian(hess_fxn(self.mol))
+
+    def set_hessian(self, h:np.ndarray) -> None:
+        # Store a Hessian that was already computed for this bead's geometry
+        h = np.asarray(h)
+        if h.shape != (len(self), len(self)):
             raise ValueError("Computed Hessian length does not match Bead molecule.")
         self._hess = h
         self.has_hess = True

@@ -78,6 +78,27 @@ def test_hessian_shape_checked():
     with pytest.raises(ValueError):
         b.hessian = lambda m: np.zeros((12, 11))
 
+def test_set_values_match_assigning_functions(model_driver):
+    mol = model_molecule()
+    a, b = Bead(mol), Bead(mol)
+    a.energy, a.gradient, a.hessian = model_driver.energy, model_driver.gradient, model_driver.hessian
+    b.set_energy(model_driver.energy(mol))
+    b.set_gradient(model_driver.gradient(mol))
+    b.set_hessian(model_driver.hessian(mol))
+    assert b.has_V and b.has_grad and b.has_hess
+    assert b.energy == a.energy
+    assert np.array_equal(b.gradient, a.gradient) and b.gradient.shape == (12,)
+    assert np.array_equal(b.hessian, a.hessian)
+
+@pytest.mark.parametrize("setter, bad", [("set_gradient", np.zeros(5)),
+                                         ("set_hessian", np.zeros((12, 11))),
+                                         ("set_hessian", np.zeros(144))])
+def test_set_values_check_shapes(setter, bad):
+    b = Bead(model_molecule())
+    with pytest.raises(ValueError):
+        getattr(b, setter)(bad)
+    assert not b.has_data
+
 def test_setting_geometry_clears_data(model_driver):
     b = Bead(model_molecule())
     b.energy, b.gradient, b.hessian = model_driver.energy, model_driver.gradient, model_driver.hessian

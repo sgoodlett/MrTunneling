@@ -218,24 +218,44 @@ class RingPolymer():
         progress = ProgressBar(len(self.beads),
                                f"Evaluating {len(self.beads)} beads ({what})",
                                transient=transient)
-        for bi, bead in enumerate(self.beads):
-            # If a bead already has a value for a quantity, skip computing
-            if not bead.has_V:
-                bead.energy = self.task_driver.energy
-            if der_lvl >= 1 and not bead.has_grad:
-                bead.gradient = self.task_driver.gradient
-            # Check for der_lvl and whether an exact Hess is known
+        # Collect what each bead still needs. A quantity the bead already has
+        #   is not recomputed; an exact Hessian is needed only at der_lvl 2.
+        jobs, targets = [], []
+        for bead in self.beads:
+            request = {"energy": not bead.has_V,
+                       "gradient": der_lvl >= 1 and not bead.has_grad,
+                       "hessian": der_lvl == 2 and not (bead.has_hess and bead.exact_hessian)}
+            if any(request.values()):
+                jobs.append((bead.mol, request))
+                targets.append(bead)
+        # Beads are independent, so they all go to the task driver at once. A
+        #   parallel driver (e.g. ParslTaskDriver) runs them concurrently.
+        #   Beads with nothing to compute count as done from the start.
+        n_cached = len(self.beads) - len(jobs)
+        progress.update(n_cached)
+        if jobs:
+            results = self.task_driver.map_compute(
+                jobs, callback=lambda n_done: progress.update(n_cached + n_done))
+            if len(results) != len(jobs):
+                raise RuntimeError(f"Task driver returned {len(results)} results "
+                                   f"for {len(jobs)} beads.")
+            for bead, (_, request), result in zip(targets, jobs, results):
+                if request["energy"]:
+                    bead.set_energy(result["energy"])
+                if request["gradient"]:
+                    bead.set_gradient(result["gradient"])
+                if request["hessian"]:
+                    bead.set_hessian(result["hessian"])
+        # Hessian bookkeeping. This comes after the results are stored because
+        #   the Hessian update uses each bead's new gradient.
+        for bead in self.beads:
             if der_lvl == 2:
-                if not (bead.has_hess and bead.exact_hessian):
-                    bead.hessian = self.task_driver.hessian
-                    bead.exact_hessian = True
+                bead.exact_hessian = True
             elif update_hess:
-                # Kinda weird but I defined bead.hessian to take a function
-                bead.hessian = lambda mol: bead.update_hessian(mol)
+                bead.set_hessian(bead.update_hessian(bead.mol))
                 bead.exact_hessian = False
             else:
                 bead.exact_hessian = False
-            progress.update(bi + 1)
         progress.close()
 
     def double_beads(self) -> None:
