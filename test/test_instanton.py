@@ -5,9 +5,11 @@ import qcelemental as qcel
 
 import mrtunneling
 from mrtunneling.constants import hbar, kb
+from mrtunneling.bead import Bead
 from mrtunneling.instanton import Instanton
-from mrtunneling.utils import proc_Hess
-from .models import build_model_ring, CH5VBMMDriver
+from mrtunneling.utils import proc_Hess, update_molecule
+from .models import (build_model_ring, model_bead_geometries, CH5VBMMDriver,
+                     MODEL_GEOM, MODEL_SYMBOLS)
 
 
 # ---------------------------------------------------------------- basics
@@ -117,9 +119,10 @@ def test_ef_step_vanishes_at_converged_instanton(ch5):
     ok, h = inst.take_step_EF()
     assert ok
     assert np.abs(h).max() < 1e-6
-    # Converged to max gradient < 1e-8, but read_state rounds geometries to
-    # 1e-8 bohr (see test_read_state_keeps_full_geometry_precision), which the
-    # stiff inter-bead springs turn into a ~4e-7 gradient
+    # Converged to max gradient < 1e-8, but the fixture only has XYZ files,
+    # which read_state reads with geometries rounded to 1e-8 bohr (see
+    # test_read_state_keeps_full_geometry_precision), and the stiff inter-bead
+    # springs turn that into a ~4e-7 gradient
     assert np.abs(inst.gradient()).max() < 1e-6
     # Half ring polymer Hessian at the instanton: exactly one negative mode
     ev = np.linalg.eigvalsh(inst.hessian())
@@ -167,10 +170,12 @@ def _legacy_save_state(inst, d):
     (d / "other_data.dat").write_text(f"wb:{inst.wb}\nT:{inst.T}")
 
 def test_save_state_files_identical_to_legacy_format(model_inst, tmp_path):
+    # The legacy files are unchanged; bead_i.json (the full molecule) is new
     model_inst.save_state(tmp_path / "new")
     _legacy_save_state(model_inst, tmp_path / "old")
     names = sorted(p.name for p in (tmp_path / "old").iterdir())
-    assert names == sorted(p.name for p in (tmp_path / "new").iterdir())
+    json_names = [f"bead_{i}.json" for i in range(len(model_inst.beads))]
+    assert sorted(names + json_names) == sorted(p.name for p in (tmp_path / "new").iterdir())
     for name in names:
         assert (tmp_path / "new" / name).read_bytes() == (tmp_path / "old" / name).read_bytes(), name
 
@@ -195,17 +200,65 @@ def test_save_and_read_state_round_trip(tmp_path):
         assert np.array_equal(a.gradient, b.gradient)
         assert np.array_equal(a.hessian, b.hessian)
 
-@pytest.mark.xfail(strict=True, reason=(
-    "read_state builds molecules with qcelemental's Molecule.from_file, which rounds "
-    "geometries to 1e-8 bohr although the files hold ~1e-12 bohr. The inter-bead "
-    "springs (k ~ m N^2 / beta^2) amplify this into gradient errors on restart. "
-    "Remove this marker once read_state keeps the full precision."))
 def test_read_state_keeps_full_geometry_precision(tmp_path):
+    # The XYZ alone gives geometries rounded to 1e-8 bohr, which the inter-bead
+    #   springs (k ~ m N^2 / beta^2) amplify into gradient errors on restart;
+    #   bead_i.json keeps them exactly
     inst = _unrounded_inst()
     inst.save_state(tmp_path / "state")
     back = Instanton.read_state(tmp_path / "state")
     for a, b in zip(inst.beads, back.beads):
-        assert np.allclose(a.mol.geometry, b.mol.geometry, rtol=0, atol=1e-11)
+        assert np.array_equal(a.mol.geometry, b.mol.geometry)
+
+def _labelled_inst():
+    # Beads whose molecule has what XYZ cannot hold: a deuterium, a charge,
+    #   and a non-default multiplicity
+    mol = qcel.models.Molecule(symbols=MODEL_SYMBOLS, geometry=MODEL_GEOM,
+                               masses=[12.0, 2.014101778, 15.99491462, 14.003074],
+                               molecular_charge=1, molecular_multiplicity=4)
+    rng = np.random.default_rng(3)
+    beads = [Bead(update_molecule(mol, geometry=MODEL_GEOM + 0.05 * rng.standard_normal(MODEL_GEOM.shape)))
+             for _ in range(3)]
+    return Instanton(-0.005, 300.0, beads, None), mol
+
+def test_read_state_keeps_isotopes_charge_and_multiplicity(tmp_path):
+    inst, mol = _labelled_inst()
+    inst.save_state(tmp_path / "state")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error") # No XYZ fallback warning
+        back = Instanton.read_state(tmp_path / "state")
+    for a, b in zip(inst.beads, back.beads):
+        assert np.array_equal(b.mol.masses, mol.masses) and np.array_equal(b.masses, a.masses)
+        assert b.mol.molecular_charge == 1 and b.mol.molecular_multiplicity == 4
+        assert b.mol.fix_com and b.mol.fix_orientation
+        assert np.array_equal(a.mol.geometry, b.mol.geometry)
+
+def test_read_state_without_json_falls_back_to_xyz_with_warning(tmp_path):
+    # Restart directories saved before bead_i.json existed
+    inst, mol = _labelled_inst()
+    inst.save_state(tmp_path / "state")
+    for p in (tmp_path / "state").glob("*.json"):
+        p.unlink()
+    with pytest.warns(UserWarning, match="no bead_<i>.json for 3 of 3 beads"):
+        back = Instanton.read_state(tmp_path / "state")
+    for a, b in zip(inst.beads, back.beads):
+        assert np.allclose(a.mol.geometry, b.mol.geometry, rtol=0, atol=1e-8)
+        assert b.mol.masses[1] == pytest.approx(1.00782503, abs=1e-6) # Plain H: the XYZ has no isotope
+
+def test_save_and_read_state_keeps_qcelemental_v2_molecules(tmp_path):
+    v2 = pytest.importorskip("qcelemental.models.v2")
+    beads = [Bead(v2.Molecule(symbols=MODEL_SYMBOLS, geometry=g, molecular_charge=1,
+                              molecular_multiplicity=4))
+             for g in model_bead_geometries(3)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error") # No pydantic deprecation warnings
+        beads[0].mol = beads[0].mol.geometry + 1e-9 * np.pi
+        Instanton(-0.005, 300.0, beads, None).save_state(tmp_path / "state")
+        back = Instanton.read_state(tmp_path / "state")
+    for a, b in zip(beads, back.beads):
+        assert type(b.mol) is v2.Molecule
+        assert b.mol.molecular_multiplicity == 4
+        assert np.array_equal(a.mol.geometry, b.mol.geometry)
 
 def test_restart_sets_driver_and_temperature(model_inst, tmp_path, model_driver):
     model_inst.save_state(tmp_path / "state")

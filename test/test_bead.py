@@ -1,10 +1,11 @@
+import warnings
 import pytest
 import numpy as np
 import qcelemental as qcel
 from mrtunneling.task_driver import TaskDriver
 from mrtunneling.bead import Bead, _write_array_txt
 from mrtunneling.constants import au_to_amu
-from .models import MorsePairDriver, model_molecule, MODEL_GEOM
+from .models import MorsePairDriver, model_molecule, MODEL_GEOM, MODEL_SYMBOLS
 
 class FauxTaskDriver(TaskDriver):
     def energy(self, mol):
@@ -107,6 +108,67 @@ def test_setting_geometry_clears_data(model_driver):
     assert np.allclose(b.mol.geometry, MODEL_GEOM + 0.01)
 
 
+# ------------------------------------------------- the bead's molecule
+
+def test_bead_asks_programs_to_keep_its_frame():
+    # Derivatives must be in the bead's frame, so its molecule tells programs
+    #   not to recenter or reorient it (Psi4: no_com, no_reorient)
+    mol = qcel.models.Molecule(symbols=MODEL_SYMBOLS, geometry=MODEL_GEOM)
+    assert not (mol.fix_com or mol.fix_orientation)
+    b = Bead(mol)
+    assert b.mol.fix_com and b.mol.fix_orientation
+    assert {"no_com", "no_reorient"} <= set(b.mol.to_string("psi4").split())
+    b.mol = MODEL_GEOM + 0.01
+    assert b.mol.fix_com and b.mol.fix_orientation
+    assert not (mol.fix_com or mol.fix_orientation)  # The caller's molecule is unchanged
+
+def test_geometry_setter_accepts_flat_geometry():
+    b = Bead(model_molecule())
+    b.mol = (MODEL_GEOM + 0.01).flatten()
+    assert b.mol.geometry.shape == MODEL_GEOM.shape
+    assert np.array_equal(b.mol.geometry, MODEL_GEOM + 0.01)
+
+@pytest.mark.parametrize("shape", [(5, 3), (3, 4), (12, 1), (13,), (4, 3, 1)])
+def test_geometry_setter_checks_shape(model_driver, shape):
+    b = Bead(model_molecule())
+    b.energy = model_driver.energy
+    with pytest.raises(ValueError, match="does not fit a bead of 4 atoms"):
+        b.mol = np.zeros(shape)
+    # Nothing changed
+    assert b.has_V and np.array_equal(b.mol.geometry, MODEL_GEOM)
+
+def test_update_with_bad_geometry_changes_nothing(model_driver):
+    b = Bead(model_molecule())
+    b.energy, b.gradient, b.hessian = model_driver.energy, model_driver.gradient, model_driver.hessian
+    with pytest.raises(ValueError):
+        b.update(np.zeros(5))
+    assert b.has_V and b.has_grad and b.has_hess and b._oldmol is None
+
+def test_bead_geometry_is_a_private_read_only_copy(model_driver):
+    g = MODEL_GEOM + 0.01
+    b = Bead(model_molecule())
+    b.energy = model_driver.energy
+    b.mol = g
+    g[0, 0] = 99.0  # Changing the caller's array does not move the bead
+    assert b.mol.geometry[0, 0] == MODEL_GEOM[0, 0] + 0.01
+    with pytest.raises(ValueError, match="read-only"):
+        b.mol.geometry[0, 0] = 1.0  # A move has to go through the setter, which clears the data
+    mol = model_molecule()
+    b = Bead(mol)
+    assert not np.shares_memory(b.mol.geometry, mol.geometry)
+
+def test_bead_works_with_qcelemental_v2_molecules(model_driver):
+    v2 = pytest.importorskip("qcelemental.models.v2")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error") # No pydantic deprecation warnings
+        b = Bead(v2.Molecule(symbols=MODEL_SYMBOLS, geometry=MODEL_GEOM))
+        b.energy, b.gradient, b.hessian = model_driver.energy, model_driver.gradient, model_driver.hessian
+        b.update(MODEL_GEOM + 0.01)
+    assert type(b.mol) is v2.Molecule and type(b._oldmol) is v2.Molecule
+    assert b.mol.fix_com and b.mol.fix_orientation
+    assert np.array_equal(b.mol.geometry, MODEL_GEOM + 0.01)
+
+
 # ------------------------------------------------------- update and Bofill
 
 def test_update_requires_full_data(model_driver):
@@ -171,7 +233,8 @@ def test_str_matches_qcelemental_xyz(model_driver, with_energy):
     assert lines[1] == (f"   {b.energy:14.10f}" if with_energy else "   0.0")
 
 def test_str_round_trips_through_qcelemental(tmp_path, model_driver):
-    # read_state reads bead_i.mol files with Molecule.from_file
+    # read_state falls back to bead_i.mol (Molecule.from_file) for directories
+    #   saved before bead_i.json existed
     b = Bead(model_molecule())
     b.energy = model_driver.energy
     (tmp_path / "bead_0.mol").write_text(str(b))
@@ -192,9 +255,9 @@ def test_write_creates_expected_files(tmp_path, model_driver):
     b = Bead(model_molecule())
     b.energy = model_driver.energy
     b.write(tmp_path, 3)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["bead_3.mol"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["bead_3.json", "bead_3.mol"]
     b.gradient, b.hessian = model_driver.gradient, model_driver.hessian
     b.write(tmp_path, 4)
-    assert {p.name for p in tmp_path.iterdir()} >= {"bead_4.mol", "bead_4.grad", "bead_4.hess"}
+    assert {p.name for p in tmp_path.iterdir()} >= {"bead_4.mol", "bead_4.json", "bead_4.grad", "bead_4.hess"}
     assert (tmp_path / "bead_4.mol").read_text() == str(b)
     assert np.array_equal(np.loadtxt(tmp_path / "bead_4.hess"), b.hessian)

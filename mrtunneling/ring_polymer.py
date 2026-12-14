@@ -4,7 +4,7 @@ from scipy.interpolate import CubicSpline
 from .constants import kb, hbar, ref_mass, au_to_amu
 from .task_driver import TaskDriver
 from .bead import Bead
-from .utils import deprecated, ProgressBar
+from .utils import deprecated, ProgressBar, update_molecule
 from .banded import all_eigenvalues
 
 class RingPolymer():
@@ -271,7 +271,7 @@ class RingPolymer():
         for bidx in range(1,len(self.beads)):
             new_geom = geom_spline(bidx - 0.5)
             new_hess = hess_spline(bidx - 0.5)
-            newBead = Bead(ref_mol.copy(update={"geometry": new_geom.reshape((natoms,3))}))
+            newBead = Bead(update_molecule(ref_mol, geometry=new_geom.reshape((natoms,3))))
             newBead._hess = new_hess.reshape((3*natoms,3*natoms))
             newBead.has_hess = True
             newBead.exact_hessian = False

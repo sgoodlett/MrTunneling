@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 import numpy as np
-from qcelemental.models.molecule import Molecule
+from qcelemental.models import Molecule
 
 class TaskDriver(ABC):
     """
@@ -13,6 +13,15 @@ class TaskDriver(ABC):
             energy:   float, Hartree
             gradient: (N,3) or (3N,) array, Hartree/bohr
             hessian:  (3N,3N) array, Hartree/bohr^2
+
+        Gradients and Hessians must be in the frame of the molecule's own
+        geometry. Many programs move a molecule to its center of mass and
+        reorient it (Psi4 does so whenever it finds symmetry) and can return
+        derivatives in that frame instead. Molecules from beads have fix_com
+        and fix_orientation set to ask for the input frame; pass them on to
+        the program. For molecules from elsewhere, utils.fix_frame(mol) sets
+        them; for Psi4, mol.to_string(dtype="psi4") then includes no_com and
+        no_reorient.
 
         Optional hooks:
             setup_env: process-wide setup, such as program options, thread

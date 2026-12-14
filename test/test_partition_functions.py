@@ -13,8 +13,9 @@ from .models import build_model_ring, model_molecule, MODEL_GEOM, IPI_KAPPA_CBE
 
 # kappa of the CH5 fixture (16 half-ring beads, N = 32, 300 K). Not converged
 # in N; the converged value is checked against the literature in test_regression_ch5.py.
-# Compared with rtol 1e-7: read_state currently rounds geometries to 1e-8 bohr,
-# which moves kappa by 2.6e-8 relative (9.9138706 vs 9.9138703 in memory).
+# Compared with rtol 1e-7: the fixture only has XYZ files, which read_state
+# reads with geometries rounded to 1e-8 bohr, and that moves kappa by 2.6e-8
+# relative (9.9138706 vs 9.9138703 in memory).
 KAPPA_CH5_FIXTURE = 9.913870332303
 
 

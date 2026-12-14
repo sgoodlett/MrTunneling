@@ -1,13 +1,14 @@
 from __future__ import annotations
 import pathlib
+import warnings
 import numpy as np
 from copy import deepcopy
 import re
 import scipy
 import qcelemental as qcel
-from qcelemental.models.molecule import Molecule
+from qcelemental.models import Molecule
 from .constants import hbar, h2cm, kb, au_to_amu, ref_mass
-from .utils import proc_Hess, deprecated
+from .utils import proc_Hess, deprecated, update_molecule, read_molecule_json
 from .banded import lowest_eigenpairs, solve_shifted
 from .task_driver import TaskDriver
 from .bead import Bead
@@ -301,7 +302,7 @@ class Instanton(RingPolymer):
         for i in range(Nbeads):
             pf = delta * np.cos(np.pi*i/(Nbeads-1)) # Go from +q_i to -q_i once
             newgeom = TSmol.geometry + pf * qi.reshape(*TSmol.geometry.shape)
-            mol_i = TSmol.copy(update={"geometry": newgeom})
+            mol_i = update_molecule(TSmol, geometry=newgeom)
             geoms.append(mol_i)
         beads = [Bead(g) for g in geoms]
         return cls(freqs[0], T, beads, task_driver, align=True)
@@ -337,10 +338,22 @@ class Instanton(RingPolymer):
         T = float(re.search(r"T:(-?\d+\.\d+)", s).groups()[0])
         # Read beads and their previous state
         nbeads = len([i for i in p.iterdir() if i.suffix == ".mol"])
+        # bead_i.json holds the full molecule. Directories saved by earlier
+        #   versions only have the XYZ in bead_i.mol, which loses isotope
+        #   masses, charge, and multiplicity, and rounds the geometry.
+        from_xyz = [i for i in range(nbeads) if not (p / f"bead_{i}.json").exists()]
+        if from_xyz:
+            warnings.warn(f"{p}: no bead_<i>.json for {len(from_xyz)} of {nbeads} beads, so their "
+                          "molecules are read from the XYZ in bead_<i>.mol: default isotope "
+                          "masses, charge, and multiplicity, and geometries rounded to 1e-8 bohr.",
+                          stacklevel=2)
         beads = []
         for i in range(nbeads):
             # Read mol and energy
-            qcmol = qcel.models.Molecule.from_file(p / f"bead_{i}.mol")
+            if i in from_xyz:
+                qcmol = qcel.models.Molecule.from_file(p / f"bead_{i}.mol")
+            else:
+                qcmol = read_molecule_json(p / f"bead_{i}.json")
             E = np.loadtxt(p / f"bead_{i}.mol", skiprows=1, max_rows=1)
             b = Bead(qcmol)
             if E == 0.0:

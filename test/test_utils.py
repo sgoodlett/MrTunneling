@@ -1,12 +1,74 @@
 import io
+import os
+import pathlib
+import subprocess
+import sys
 import warnings
 import numpy as np
 import pytest
 import qcelemental as qcel
 
 from mrtunneling.constants import au_to_amu
-from mrtunneling.utils import proc_Hess, deprecated, ProgressBar
-from .models import MorsePairDriver
+from mrtunneling.utils import (proc_Hess, deprecated, ProgressBar, update_molecule,
+                               fix_frame, read_molecule_json)
+from .models import MorsePairDriver, MODEL_GEOM, MODEL_SYMBOLS
+
+
+# ---------------------------------------------------------------- molecules
+
+def _molecule_models():
+    # The v1 model always; the v2 model with QCElemental >= 0.50
+    models = [pytest.param(qcel.models.Molecule, id="v1")]
+    try:
+        from qcelemental.models.v2 import Molecule as MoleculeV2
+        models.append(pytest.param(MoleculeV2, id="v2"))
+    except ImportError:
+        models.append(pytest.param(None, id="v2", marks=pytest.mark.skip("needs QCElemental >= 0.50")))
+    return models
+
+@pytest.mark.parametrize("Molecule", _molecule_models())
+def test_update_molecule_replaces_fields_without_warnings(Molecule):
+    mol = Molecule(symbols=MODEL_SYMBOLS, geometry=MODEL_GEOM)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        new = update_molecule(mol, geometry=MODEL_GEOM + 0.5, fix_com=True)
+    assert type(new) is Molecule
+    assert np.array_equal(new.geometry, MODEL_GEOM + 0.5) and new.fix_com
+    assert np.array_equal(mol.geometry, MODEL_GEOM) and not mol.fix_com
+
+@pytest.mark.parametrize("Molecule", _molecule_models())
+def test_fix_frame_sets_flags_for_psi4(Molecule):
+    mol = Molecule(symbols=MODEL_SYMBOLS, geometry=MODEL_GEOM)
+    assert "no_reorient" not in mol.to_string("psi4")
+    fixed = fix_frame(mol)
+    assert fixed.fix_com and fixed.fix_orientation
+    assert {"no_com", "no_reorient"} <= set(fixed.to_string("psi4").split())
+    assert fix_frame(fixed) is fixed
+
+@pytest.mark.parametrize("Molecule", _molecule_models())
+def test_read_molecule_json_keeps_everything(Molecule, tmp_path):
+    mol = Molecule(symbols=MODEL_SYMBOLS, geometry=MODEL_GEOM,
+                   masses=[12.0, 2.014101778, 15.99491462, 14.003074],
+                   molecular_charge=1, molecular_multiplicity=4, fix_com=True)
+    # Full precision, as an optimization produces it (the constructor rounds to 1e-8 bohr)
+    geom = MODEL_GEOM + 1e-9 * np.pi
+    mol = update_molecule(mol, geometry=geom)
+    (tmp_path / "m.json").write_text(mol.serialize("json"))
+    back = read_molecule_json(tmp_path / "m.json")
+    assert type(back) is Molecule
+    assert np.array_equal(back.geometry, geom)
+    assert np.array_equal(back.masses, mol.masses)
+    assert back.molecular_charge == 1 and back.molecular_multiplicity == 4 and back.fix_com
+
+def test_package_imports_without_qcelemental_deprecation_warnings():
+    # QCElemental >= 0.50 deprecates qcelemental.models.molecule and similar
+    #   import paths (to be removed as soon as 0.70)
+    root = pathlib.Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")])))
+    code = "import mrtunneling, mrtunneling.parsl_driver, mrtunneling.opt_rate, mrtunneling.partition_functions"
+    run = subprocess.run([sys.executable, "-W", "error:qcelemental.models.:DeprecationWarning", "-c", code],
+                         cwd=root, env=env, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
 
 
 # ---------------------------------------------------------------- proc_Hess

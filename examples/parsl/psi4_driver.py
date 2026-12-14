@@ -13,6 +13,10 @@
       - The thread count defaults to OMP_NUM_THREADS. Parsl's
         HighThroughputExecutor sets it for each worker when cpu_affinity is
         used, so each Psi4 calculation uses exactly the cores of its worker.
+      - Every geometry goes to Psi4 with no_com and no_reorient (fix_frame).
+        Without them, Psi4 reorients a molecule it finds symmetric and
+        returns the gradient and Hessian in its reoriented frame instead of
+        the molecule's.
 
     This file must be importable on the workers, so keep the driver here and
     not in the run script (see README.md, "Writing a driver for Parsl").
@@ -20,6 +24,7 @@
 import os
 import psi4
 from mrtunneling import TaskDriver
+from mrtunneling.utils import fix_frame
 
 
 class PsiRunner(TaskDriver):
@@ -51,7 +56,7 @@ class PsiRunner(TaskDriver):
 
     def _run(self, kind:str, mol):
         # kind: "energy", "gradient", or "hessian". Returns (result, wavefunction).
-        psi4.geometry(mol.to_string(dtype="psi4"))
+        psi4.geometry(fix_frame(mol).to_string(dtype="psi4"))
         try:
             return getattr(psi4, kind)(self.method, return_wfn=True)
         finally:

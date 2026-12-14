@@ -221,6 +221,16 @@ energy from a gradient calculation for free; `PsiRunner.compute` takes it
 from the gradient's wavefunction, which saves one SCF per bead on every
 gradient-only step. Return a dict with a key for each requested quantity.
 
+**Return derivatives in the molecule's own frame.** This applies to every
+driver, with or without Parsl. Many programs move a molecule to its center
+of mass and reorient it, and some then return the gradient and Hessian in
+that new frame. Psi4 does this whenever it finds symmetry. Molecules from
+beads have `fix_com` and `fix_orientation` set to ask for the input frame,
+so pass them on. For molecules from elsewhere, such as a transition state you
+compute directly, `mrtunneling.utils.fix_frame(mol)` sets them. `PsiRunner`
+sends `fix_frame(mol).to_string(dtype="psi4")`, which includes `no_com` and
+`no_reorient`.
+
 **Thread safety.** With Parsl's `HighThroughputExecutor`, each worker is a
 separate process. Parsl's `ThreadPoolExecutor` shares one driver object
 across threads in one process; Psi4 and most Fortran codes are not
@@ -365,6 +375,12 @@ python run_instanton.py local --workers 4 --restart instanton_run/step_12
 
 `run_instanton.py` numbers the new steps after the step it restarts from.
 Exact Hessians are recomputed at the first step of a restart.
+
+Each saved step holds `bead_<i>.json`, the bead's full molecule (exact
+geometry, isotope masses, charge, multiplicity), and `read_state` uses it.
+Directories saved by earlier versions only have the XYZ in `bead_<i>.mol`.
+`read_state` still reads those, but it warns, because isotope masses, charge,
+and multiplicity then take their default values.
 
 ## Logs
 

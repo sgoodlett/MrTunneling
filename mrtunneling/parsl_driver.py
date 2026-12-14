@@ -30,7 +30,7 @@
 from collections.abc import Callable, Sequence
 from concurrent.futures import as_completed
 import numpy as np
-from qcelemental.models.molecule import Molecule
+from qcelemental.models import Molecule
 from .task_driver import TaskDriver
 
 

@@ -10,6 +10,7 @@ CH5VBMMDriver wraps the CH5_VBMM_CBG_2009 surface from chempotpy for the
 regression tests against published instanton results. It needs chempotpy.
 """
 import pathlib
+import warnings
 import numpy as np
 import qcelemental as qcel
 from mrtunneling.task_driver import TaskDriver
@@ -204,8 +205,13 @@ def load_ch5_fixture():
         beads, exact Hessians) and the transition state bead, as written by
         test/data/make_ch5_fixture.py. No chempotpy needed.
     """
-    inst = Instanton.read_state(CH5_INSTANTON_DIR)
+    # The fixture directories predate bead_i.json, so read_state reads the XYZ
+    #   files and warns. Nothing is lost here: CH5 is neutral, a doublet (the
+    #   default), and has no isotope labels.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*no bead_<i>.json", category=UserWarning)
+        inst = Instanton.read_state(CH5_INSTANTON_DIR)
+        ts = Instanton.read_state(CH5_TS_DIR).beads[0]
     for bead in inst.beads:
         bead.exact_hessian = True
-    ts = Instanton.read_state(CH5_TS_DIR).beads[0]
     return inst, ts
