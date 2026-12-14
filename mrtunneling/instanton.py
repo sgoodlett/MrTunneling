@@ -7,7 +7,8 @@ import scipy
 import qcelemental as qcel
 from qcelemental.models.molecule import Molecule
 from .constants import hbar, h2cm, kb, au_to_amu, ref_mass
-from .utils import proc_Hess
+from .utils import proc_Hess, deprecated
+from .banded import lowest_eigenpairs, solve_shifted
 from .task_driver import TaskDriver
 from .bead import Bead
 from .ring_polymer import RingPolymer
@@ -29,7 +30,8 @@ class Instanton(RingPolymer):
         "tr_lower_bound": 0.0,
         "tr_upper_bound": 2.0,
         "tr_good_step_lower": 0.25,
-        "tr_good_step_upper": 1.75
+        "tr_good_step_upper": 1.75,
+        "save_every": 1, # Save state every n optimization steps (converged/final step always saved)
     }
 
     def __init__(self, wb:float, T:float, beads:list[Bead], 
@@ -46,15 +48,44 @@ class Instanton(RingPolymer):
         # Crossover temperature, don't run instantons above this temperature
         return hbar * np.abs(self.wb) / (2*np.pi*kb)
 
-    def optimize(self, opt_plan:dict, save_dir_prefix="") -> int:
+    # Columns of the per-step optimization table
+    _conv_keys = ("rms_step", "max_step", "rms_grad", "max_grad")
+    _conv_labels = ("RMS step", "max step", "RMS grad", "max grad")
+
+    def _print_step_header(self) -> None:
+        crit = (self.step_rms_convergence, self.step_max_convergence,
+                self.grad_rms_convergence, self.grad_max_convergence)
+        #head = f"  {'step':>6} {'lambda':>10} {'h_1':>10} {'h_2':>10} |" \
+        #       + "".join(f" {lab:>10}" for lab in self._conv_labels)
+        head = f"  {'step':>6}" \
+               + "".join(f" {lab:>10}" for lab in self._conv_labels)
+        print(head)
+        #print(f"  {'target':>6} {'':>10} {'':>10} {'':>10} |"
+        #      + "".join(f" {c:>9.2e} " for c in crit))
+        print(f"  {'target':>6} "
+              + "".join(f" {c:>9.2e} " for c in crit))
+        print("  " + "-" * (len(head) - 2))
+
+    def _print_step_row(self, step_number:int) -> None:
+        info = getattr(self, "step_info", None) or {}
+        def num(key):
+            return f" {info[key]:>10.2e}" if key in info else f" {'':>10}"
+        conv = self.convergence_info
+        cols = "".join(f" {conv[k]:>9.2e}{'*' if conv[k + '_ok'] else ' '}"
+                       for k in self._conv_keys)
+        #print(f"  {step_number:>6}{num('lambda')}{num('h_1')}{num('h_2')} |{cols}", flush=True)
+        print(f"  {step_number:>6} {cols}", flush=True)
+
+    def optimize(self, opt_plan:dict, save_dir_prefix="", print_opt_plan=True) -> int:
         self.old_Hevals = None
         self.old_Hevecs = None
-        self.read_opt_plan(opt_plan)
+        self.read_opt_plan(opt_plan, print_out=print_opt_plan)
         # Compute exact Hessian for first step
         self.evaluate_all_beads(der_lvl=2)
         self.save_state(save_dir_prefix + f"step_{self.restart_at}")
+        self._print_step_header()
         for iter in range(1,self.max_iter):
-            print(f"\tStep {iter+self.restart_at}")
+            self.step_info = {}
             # Calculate step
             if self.opt_method == "nr":
                 step = self.take_step_NR()
@@ -63,13 +94,17 @@ class Instanton(RingPolymer):
                 # Scale down step
                 if np.max(np.abs(step)) > self.step_limit:
                     step *= self.step_limit / np.max(np.abs(step))
-            elif self.opt_method == "evf":
-                good, step = self.take_step_EF()
+            elif self.opt_method in ("evf", "evf_dense"):
+                # "evf_dense" selects the deprecated dense implementation
+                take_step = self.take_step_EF if self.opt_method == "evf" else self.take_step_EF_dense
+                good, step = take_step()
                 if not good:
-                    self.evaluate_all_beads(der_lvl=2)
-                    good, step = self.take_step_EF()
+                    print("  ! Step rejected: recomputing exact Hessians and retrying")
+                    self.evaluate_all_beads(der_lvl=2, transient=True)
+                    good, step = take_step()
                     if not good:
-                        print("FOOK")
+                        raise RuntimeError("Eigenvector-following step rejected again "
+                                           "after recomputing exact Hessians.")
                 #step = self.Minv() @ h
                 # Scale down step
                 if np.max(np.abs(step)) > self.step_limit:
@@ -87,19 +122,22 @@ class Instanton(RingPolymer):
             
             # Evaluate new beads
             if self.do_exact_hess_updates and iter % self.hess_every == 0:
-                self.evaluate_all_beads(der_lvl=2)
+                self.evaluate_all_beads(der_lvl=2, transient=True)
             else:
-                self.evaluate_all_beads(der_lvl=1, update_hess=True)
-            
-            # Save and check for convergence
-            self.save_state(save_dir_prefix + f"step_{iter+self.restart_at}")
+                self.evaluate_all_beads(der_lvl=1, update_hess=True, transient=True)
+
+            # Check for convergence and save. Always save the converged and the
+            # last allowed step so a restart point exists.
             converged = self.check_convergence(step, self.gradient())
+            self._print_step_row(iter + self.restart_at)
+            if converged or iter % self.save_every == 0 or iter == self.max_iter - 1:
+                self.save_state(save_dir_prefix + f"step_{iter+self.restart_at}")
             if converged:
-                print("Done")
+                print(f"  Converged after {iter} steps (* = criterion met).")
                 return 0
         raise Exception("Max number of iterations reached without convergence!")
 
-    def read_opt_plan(self, opt_plan:dict) -> None:
+    def read_opt_plan(self, opt_plan:dict, print_out=False) -> None:
         # Get relevant optimization settings
         new_opt_plan = self._default_opt_plan.copy()
         invalid = set(opt_plan.keys()) - set(self._default_opt_plan.keys())
@@ -110,12 +148,19 @@ class Instanton(RingPolymer):
         # Set as attributes
         for key, value in new_opt_plan.items():
             setattr(self, key, value)
-            kval = eval(f"self.{key}")
-            if type(kval) is float:
-                print(f"\t{key:20s} = {kval:5.2e}")
-            elif type(kval) is str:
-                print(f"\t{key:20s} = {kval:8s}")
-        print("\n")
+        # Print settings, three per line
+        if print_out:
+            print(f"\nInstanton optimization: {len(self.beads)} half-ring beads "
+                  f"(N = {self.N}), T = {self.T:.1f} K")
+            print("  OPTIMIZATION SETTINGS:")
+            def fmt(v):
+                return f"{v:.2e}" if isinstance(v, float) else str(v)
+            items = [f"{k:<20s} {fmt(v):<9s}" for k, v in new_opt_plan.items()]
+            for i in range(0, len(items), 3):
+                print("  " + "   ".join(items[i:i+3]).rstrip())
+            print("\n")
+        if not isinstance(self.save_every, int) or self.save_every < 1:
+            raise ValueError(f"save_every must be a positive integer, got {self.save_every}")
         if self.hess_every < 1:
             self.do_exact_hess_updates = False
         else:
@@ -131,7 +176,52 @@ class Instanton(RingPolymer):
         h = -1.0 * np.linalg.pinv(H, hermitian=True) @ g
         return h
 
-    def take_step_EF(self) -> np.ndarray:
+    def take_step_EF(self) -> tuple[bool, np.ndarray]:
+        """
+            Eigenvector-following step, using the banded half ring polymer
+            Hessian. Gives the same step as take_step_EF_dense:
+
+                h = sum_i alpha F_i / (lambda - h_i) v_i = alpha (lambda I - H)^-1 g
+
+            so only the two lowest eigenvalues (to choose alpha and lambda), one
+            banded linear solve, and the lowest eigenvector (for the overlap
+            check) are needed, instead of a full diagonalization.
+        """
+        g = self.gradient()
+        ab = self.hessian_band()
+        Heval, vecs = lowest_eigenpairs(ab, k=2, vec_index=(0,))
+        v0 = vecs[0]
+
+        # Check H
+        if self.old_Hevals is None or self.old_Hevecs is None:
+            pass
+        else:
+            if np.isclose(self.old_Hevals[1], 0, atol=1e-5) and Heval[1] < -1:
+                print(f"  ! Hessian eigenvalues exploded (h_2 = {Heval[1]:.2e})")
+                return False, None
+            evec_overlap = self.old_Hevecs[:, 0] @ v0
+            if np.abs(evec_overlap) < 0.8:
+                print(f"  ! Lowest Hessian eigenvector changed (overlap with previous step {evec_overlap:+.3f})")
+
+        # Save the relevant eigenpairs. Only the lowest eigenvector is used:
+        # the second eigenvalue lies among the near-degenerate zero modes, so
+        # its eigenvector is not well defined.
+        self.old_Hevals = Heval[0:2]
+        self.old_Hevecs = v0[:, None]
+
+        if (Heval[0]/2.0) < Heval[1]:
+            alpha = 1.0
+            labda = (Heval[0] + 2*Heval[1]) / 4.0
+        else:
+            alpha = (Heval[0] - Heval[1]) / Heval[1]
+            labda = (Heval[0] + 3*Heval[1]) / 4.0
+        # Reported in the optimization table
+        self.step_info = {"lambda": labda, "h_1": Heval[0], "h_2": Heval[1]}
+        h = solve_shifted(ab, labda, alpha * g)
+        return True, h
+
+    @deprecated("Instanton.take_step_EF (dense O(N^3) diagonalization every step)")
+    def take_step_EF_dense(self) -> tuple[bool, np.ndarray]:
         g = self.gradient()
         H = self.hessian()
         Heval, Hevec = np.linalg.eigh(H)
@@ -141,12 +231,11 @@ class Instanton(RingPolymer):
             pass
         else:
             if np.isclose(self.old_Hevals[1], 0, atol=1e-5) and Heval[1] < -1:
-                print("Oh shit, evals exploded")
+                print(f"  ! Hessian eigenvalues exploded (h_2 = {Heval[1]:.2e})")
                 return False, None
             evec_overlap = self.old_Hevecs.T @ Hevec[:,0:2]
             if np.abs(evec_overlap[0,0]) < 0.8:
-                print("Oh shit, evec changed!")
-                print("\t", evec_overlap)
+                print(f"  ! Lowest Hessian eigenvector changed (overlap with previous step {evec_overlap[0,0]:+.3f})")
 
         # Save the two relevant eigenpairs
         self.old_Hevals = Heval[0:2]
@@ -159,7 +248,8 @@ class Instanton(RingPolymer):
         else:
             alpha = (Heval[0] - Heval[1]) / Heval[1]
             labda = (Heval[0] + 3*Heval[1]) / 4.0
-        print(f"\tlambda = {labda:5.2e}, h_1 = {Heval[0]:5.2e}, h_2 = {Heval[1]:5.2e}")
+        # Reported in the optimization table
+        self.step_info = {"lambda": labda, "h_1": Heval[0], "h_2": Heval[1]}
         xi = alpha * F / (labda - Heval)
         h = xi @ Hevec.T
         return True, h
@@ -174,15 +264,13 @@ class Instanton(RingPolymer):
         rms_grad_chk = grad_norm < self.grad_rms_convergence
         max_step_chk = max_step  < self.step_max_convergence
         max_grad_chk = max_grad  < self.grad_max_convergence
-        print("\t-----Convergence Check-----")
-        print_these = [["\tRMS Step size"   , self.step_rms_convergence, rms_step_chk, step_norm], 
-                       ["\tMax Step size"   , self.step_max_convergence, max_step_chk, max_step], 
-                       ["\tRMS Grad norm"   , self.grad_rms_convergence, rms_grad_chk, grad_norm], 
-                       ["\tMax Grad Element", self.grad_max_convergence, max_grad_chk, max_grad]]
-        for i in print_these:
-            sign = ">" if i[2] else "<"
-            print(f"{i[0]:20s}   {i[1]:10.7e} {sign} {i[3]:10.7e}")
-        print("\t---------------------------")
+        # Reported in the optimization table
+        self.convergence_info = {
+            "rms_step": step_norm, "rms_step_ok": rms_step_chk,
+            "max_step": max_step,  "max_step_ok": max_step_chk,
+            "rms_grad": grad_norm, "rms_grad_ok": rms_grad_chk,
+            "max_grad": max_grad,  "max_grad_ok": max_grad_chk,
+        }
         if rms_step_chk and rms_grad_chk and max_step_chk and max_grad_chk:
             return True
         else:
@@ -222,17 +310,21 @@ class Instanton(RingPolymer):
         # Save data to directory: dirname
         d = pathlib.Path(dirname)
         d.mkdir(parents=True, exist_ok=True)
-        self.write_to_mXYZ(d / "all_structs.xyz")
+        # Format each bead once; the same text goes to all_structs.xyz and bead_i.mol
+        xyzs = [str(bead) for bead in self.beads]
+        self.write_to_mXYZ(d / "all_structs.xyz", xyzs)
         for b, bead in enumerate(self.beads):
-            bead.write(d, b)
+            bead.write(d, b, xyz=xyzs[b])
         with open(d / "other_data.dat", "w") as f:
             f.write(f"wb:{self.wb}\n")
             f.write(f"T:{self.T}")
 
-    def write_to_mXYZ(self, fn:str) -> None:
+    def write_to_mXYZ(self, fn:str, xyzs:list[str]|None=None) -> None:
         # Write an XYZ file with all of the beads
+        if xyzs is None:
+            xyzs = [str(i) for i in self.beads]
         with open(f"{fn}", "w") as f:
-            f.write("\n>\n".join([str(i) for i in self.beads]))
+            f.write("\n>\n".join(xyzs))
     
     @classmethod
     def read_state(cls, restart_dir:str) -> Instanton:

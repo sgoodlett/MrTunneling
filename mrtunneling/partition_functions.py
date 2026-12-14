@@ -1,5 +1,6 @@
+import warnings
 import numpy as np
-from .utils import proc_Hess
+from .utils import proc_Hess, deprecated
 from .constants import hbar, time_au_to_s
 from .ring_polymer import RingPolymer
 # I have no clue if any of these work...
@@ -17,15 +18,28 @@ def rot_pfxn(ring_polymer:RingPolymer) -> float:
     return out
 
 def analyze_hessian(ring_polymer:RingPolymer) -> np.ndarray:
-    mwHess = ring_polymer.mw_full_hess()
+    # Eigenvalues of the mass-weighted full ring polymer Hessian, from banded
+    # half-size blocks (see RingPolymer.mw_full_hess_eigenvalues)
+    eigvals = ring_polymer.mw_full_hess_eigenvalues()
+    return _check_and_select_modes(eigvals)
+
+@deprecated("partition_functions.analyze_hessian (dense O(N^2) memory, O(N^3) time)")
+def analyze_hessian_dense(ring_polymer:RingPolymer) -> np.ndarray:
+    with warnings.catch_warnings(): # Only warn once, for this function
+        warnings.simplefilter("ignore", FutureWarning)
+        mwHess = ring_polymer.mw_full_hess()
     eigvals, eigvecs = np.linalg.eigh(mwHess)
-    print(eigvals[:20])
+    return _check_and_select_modes(eigvals)
+
+def _check_and_select_modes(eigvals:np.ndarray) -> np.ndarray:
     # Check Hessian structure
     zeros = np.isclose(eigvals, 0.0, atol=1e-7)
     negatives = eigvals < 0.0
     n_zero = np.sum(zeros)
     if n_zero != 7:
-        print(f"Wrong number of zero modes {n_zero}.")
+        warnings.warn(f"Expected 7 zero modes in the full ring polymer Hessian, found {n_zero}. "
+                      f"Lowest eigenvalues: {np.array2string(eigvals[:10], precision=2)}",
+                      stacklevel=3)
     n_negatives = np.sum(negatives & ~zeros)
     if n_negatives != 1:
         raise ValueError(f"Wrong number of negative nonzero modes {n_negatives}.")
@@ -49,18 +63,12 @@ def vib_pfxn_inst(ring_polymer:RingPolymer) -> float:
     # holds N/2 - 1 springs; each appears twice in the full ring, and the two
     # springs joining the halves have zero length.
     BN = 2.0 * np.sum([beads[0].masses * (beads[i].x - beads[i-1].x)**2 for i in range(1, len(beads))])
-    log_out = 0.0
-    #out = np.prod([1.0/(ring_polymer.betaN * hbar * np.abs(eta)) for eta in etas])
-    for eta in etas:
-        log_out += np.log((ring_polymer.betaN * hbar * eta)**-1)
-        #print("tt ", eta, out)
-    Bbb = np.sqrt(2*np.pi*BN / (ring_polymer.betaN * hbar**2))
-    #out *= Bbb
-    Ccc = ring_polymer.N**7
-    #out *= Ccc
-    print("min etas, max etas, BN, out1, Bbb, Ccc: ", np.min(etas), np.max(etas), BN, log_out, Bbb, np.log(Ccc))
-    out = np.exp(log_out + np.log(Bbb) + np.log(Ccc))
-    return out
+    # Product over nonzero modes of 1 / (beta_N hbar |eta|), accumulated in log
+    # space because the product under/overflows for large N
+    log_modes = -np.sum(np.log(ring_polymer.betaN * hbar * etas))
+    log_cyclic = 0.5 * np.log(2*np.pi*BN / (ring_polymer.betaN * hbar**2))
+    log_N = 7 * np.log(ring_polymer.N)
+    return np.exp(log_modes + log_cyclic + log_N)
 
 def classical_rate(ts_rp:RingPolymer, r_rp:RingPolymer) -> float:
     Q_t_ts = trans_pfxn(ts_rp)
@@ -104,12 +112,9 @@ def kappa(inst_rp:RingPolymer, ts_rp:RingPolymer) -> float:
     Q_t_ts = trans_pfxn(ts_rp)
     Q_r_ts = rot_pfxn(ts_rp)
     Q_v_ts = vib_pfxn_R(ts_rp, n_ignore=7) # 7 because TS
-    #print(Q_t_inst, Q_r_inst, Q_v_inst)
-    #print(Q_t_ts, Q_r_ts, Q_v_ts)
     inst_S_over_h = inst_rp.full_U() * inst_rp.betaN
     ts_V = ts_rp.beads[0]._V
     exponent = (-inst_S_over_h) + (ts_rp.beta*ts_V)
     prefactor = np.log(Q_t_inst) + np.log(Q_r_inst) + np.log(Q_v_inst)
     prefactor += -np.log(Q_t_ts) - np.log(Q_r_ts) - np.log(Q_v_ts)
-    #print(np.exp(prefactor), np.exp(exponent))
     return np.exp(prefactor + exponent)

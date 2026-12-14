@@ -1,8 +1,24 @@
 import pathlib
 import numpy as np
+import qcelemental as qcel
 from collections.abc import Callable
 from qcelemental.models.molecule import Molecule
 from .constants import au_to_amu, ref_mass
+
+
+def _write_array_txt(path:pathlib.Path, arr:np.ndarray) -> None:
+    """
+        Byte-identical to np.savetxt(path, arr) for a 1D or 2D float array
+        ('%.18e', space-delimited, one row per line, a 1D array written as a
+        column), but formats the whole array in one operation instead of
+        row by row.
+    """
+    a = np.asarray(arr, dtype=float)
+    if a.ndim == 1:
+        a = a[:, None]
+    row = " ".join(["%.18e"] * a.shape[1]) + "\n"
+    with open(path, "w") as f:
+        f.write((row * a.shape[0]) % tuple(a.ravel()))
 
 class Bead():
     def __init__(self, mol:Molecule) -> None:
@@ -38,14 +54,24 @@ class Bead():
         self.Minv = np.diag(np.sqrt(self.masses / ref_mass)**-1)
 
     def __str__(self) -> str:
-        s = self._mol.to_string("xyz").splitlines()
+        """
+            XYZ text of the bead (Angstrom) with the energy on the comment line.
+
+            Formatted directly rather than through Molecule.to_string("xyz"),
+            which re-validates the molecule on every call and dominated the time
+            spent saving optimization steps. The output is byte-identical to the
+            to_string version: element left-justified in 17 characters, then
+            coordinates as {:>17.12f}, joined by two spaces.
+        """
+        mol = self._mol
+        geom = np.asarray(mol.geometry).reshape(-1, 3) * qcel.constants.bohr2angstroms
+        lines = []
+        for sym, real, xyz in zip(mol.symbols, mol.real, geom):
+            label = sym if real else "@" + sym
+            lines.append(f"{label:17}  {xyz[0]:>17.12f}  {xyz[1]:>17.12f}  {xyz[2]:>17.12f}")
         # Put energy in comment line
-        if self.has_V:
-            s[1] = f"   {self.energy:14.10f}"
-        else:
-            s[1] = f"   {0.0}"
-        s = "\n".join(s)
-        return s
+        comment = f"   {self.energy:14.10f}" if self.has_V else f"   {0.0}"
+        return "\n".join([str(len(lines)), comment] + lines)
 
     def __len__(self) -> int:
         return len(self._mol.geometry.flatten())
@@ -170,15 +196,21 @@ class Bead():
         H_new = H + phi * Powell + (1.0 - phi) * MS
         return H_new
 
-    def write(self, dir:str, idx:int) -> None:
-        # Save bead and relevant attributes to files in dir
+    def write(self, dir:pathlib.Path, idx:int, xyz:str|None=None) -> None:
+        """
+            Save bead and relevant attributes to files in dir.
+            xyz: this bead's str(), if the caller already has it (avoids
+                formatting it twice when the same text also goes into
+                all_structs.xyz).
+        """
+        dir = pathlib.Path(dir)
         root = f"bead_{idx}"
         with open(dir / f"{root}.mol", "w") as f:
-            f.write(self.__str__())
+            f.write(self.__str__() if xyz is None else xyz)
         if self.has_grad:
-            np.savetxt(dir / f"{root}.grad", self._grad)
+            _write_array_txt(dir / f"{root}.grad", self._grad)
         if self.has_hess:
-            np.savetxt(dir / f"{root}.hess", self._hess)
+            _write_array_txt(dir / f"{root}.hess", self._hess)
 
 #    def _check_quantity(self, X):
 #        # X is a vector or square matrix with shape 3N or 3Nx3N
