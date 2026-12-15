@@ -3,7 +3,8 @@ import numpy as np
 import qcelemental
 
 from mrtunneling import TaskDriver
-from qcelemental.models.v2.molecule import Molecule
+from qcelemental.models import Molecule
+from mrtunneling.utils import update_molecule
 
 
 class ChemPotPyRunner(TaskDriver):
@@ -37,8 +38,8 @@ class ChemPotPyRunner(TaskDriver):
             geom_plus[i] += h
             geom_minus[i] -= h
 
-            mol_plus = mol.model_copy(update={"geometry": geom_plus.reshape(-1, 3)})
-            mol_minus = mol.model_copy(update={"geometry": geom_minus.reshape(-1, 3)})
+            mol_plus = update_molecule(mol, geometry=geom_plus.reshape(-1, 3))
+            mol_minus = update_molecule(mol, geometry=geom_minus.reshape(-1, 3))
 
             grad_plus = self.gradient(mol_plus).flatten()
             grad_minus = self.gradient(mol_minus).flatten()

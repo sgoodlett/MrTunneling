@@ -1,8 +1,11 @@
+import warnings
 import numpy as np
 from scipy.interpolate import CubicSpline
 from .constants import kb, hbar, ref_mass, au_to_amu
 from .task_driver import TaskDriver
 from .bead import Bead
+from .utils import deprecated, ProgressBar, update_molecule
+from .banded import all_eigenvalues
 
 class RingPolymer():
     """
@@ -106,6 +109,60 @@ class RingPolymer():
                 bigHess[dend:post_dend, dstart:dend] -= A
         return bigHess
 
+    def hessian_band(self, end_spring_factor:float=0.0,
+                     mass_weight:bool=False) -> np.ndarray:
+        """
+            Half ring polymer Hessian (the same matrix as hessian()) in
+            symmetric lower-band storage, built directly from the beads without
+            forming the dense matrix:
+
+                ab[k, j] = H[j + k, j],   k = 0 .. l,   l = 3 * natoms
+
+            The bandwidth is l: bead blocks are full (offsets 0 .. l-1) and the
+            spring coupling between neighbouring beads is diagonal (offset l).
+
+            end_spring_factor: number of extra spring terms added to the
+                diagonal blocks of the first and last bead (see
+                mw_full_hess_eigenvalues).
+            mass_weight: return M^-1/2 H M^-1/2 instead of H.
+        """
+        n, l = len(self.beads), len(self.beads[0])
+        s = np.diag(self.spring_subhess()) # spring constant per coordinate
+        ab = np.zeros((l + 1, n * l))
+        for b, bead in enumerate(self.beads):
+            n_springs = 2.0 if 0 < b < n - 1 else 1.0
+            if b == 0 or b == n - 1:
+                n_springs += end_spring_factor
+            D = bead.hessian + np.diag(n_springs * s)
+            for k in range(l): # Sub-diagonals of the bead block
+                ab[k, b*l:(b+1)*l - k] = np.diagonal(D, -k)
+            if b < n - 1: # Spring coupling to bead b+1
+                ab[l, b*l:(b+1)*l] = -s
+        if mass_weight:
+            w = np.concatenate([np.diag(bead.Minv) for bead in self.beads])
+            for k in range(l + 1):
+                ab[k, :n*l - k] *= w[k:] * w[:n*l - k]
+        return ab
+
+    def mw_full_hess_eigenvalues(self) -> np.ndarray:
+        """
+            Eigenvalues (ascending) of the mass-weighted full ring polymer
+            Hessian, i.e. np.linalg.eigvalsh(self.mw_full_hess()), without
+            forming the dense (2 * n * l)^2 matrix.
+
+            With the full ring ordered as the half ring followed by its copy,
+            the Hessian has the form [[A, B], [B, A]], where B only couples the
+            first and last bead to their copies. Its spectrum is therefore
+            eig(A + B) together with eig(A - B):
+                A + B: the end-bead couplings cancel the extra end springs,
+                       leaving the open half chain, hessian().
+                A - B: the half chain with two extra springs on each end bead.
+            Both are banded, so the cost is linear in the number of beads.
+        """
+        sym = all_eigenvalues(self.hessian_band(0.0, mass_weight=True))
+        antisym = all_eigenvalues(self.hessian_band(2.0, mass_weight=True))
+        return np.sort(np.concatenate([sym, antisym]))
+
     def full_U(self, ref_E=0.0) -> float:
         # Full ring polymer potential
         return 2.0 * self.U(ref_E=ref_E)
@@ -116,6 +173,7 @@ class RingPolymer():
         half_grad = self.gradient()
         return np.hstack((half_grad, half_grad))
 
+    @deprecated("RingPolymer.mw_full_hess_eigenvalues (dense O(N^2) memory, O(N^3) time)")
     def full_hessian(self) -> np.ndarray:
         # Hessian of full ring polymer
         # Structured as Bead_0, Bead_1, ..., Bead_N/2-1, Bead_0, Bead_1, ..., Bead_N/2-1
@@ -131,48 +189,74 @@ class RingPolymer():
         off_diag[-lmol:,-lmol:] -= A
         return np.block([[half_Hess, off_diag],[off_diag, half_Hess]])
 
+    @deprecated("RingPolymer.mw_full_hess_eigenvalues (dense O(N^2) memory, O(N^3) time)")
     def mw_full_hess(self) -> np.ndarray:
         # Mass-weighting matrix for full ring polymer Hessian
-        fh = self.full_hessian()
+        with warnings.catch_warnings(): # Only warn once, for mw_full_hess itself
+            warnings.simplefilter("ignore", FutureWarning)
+            fh = self.full_hessian()
         Mweight = np.diag(np.tile(np.diag(self.Minv()), 2))
         return Mweight @ fh @ Mweight
 
-    def evaluate_all_beads(self, der_lvl=1, update_hess=False) -> None:
+    def evaluate_all_beads(self, der_lvl=1, update_hess=False,
+                           transient=False) -> None:
         """
             For each bead, evaluate request features.
             Always evaluate energy of beads.
-            For der_lvl (derivative level) greater than 0 also 
+            For der_lvl (derivative level) greater than 0 also
                 evaluate gradients.
             For der_lvl greater than 1 evaluate Hessians.
-            update_hess: Whether to do a Hessian update for the beads when not 
+            update_hess: Whether to do a Hessian update for the beads when not
                 evaluating exact Hessian
+            transient: erase the progress bar when done (used inside the
+                optimization loop so the per-step table stays readable)
         """
         assert type(der_lvl) == int
         if der_lvl < 0 or der_lvl > 2:
             raise ValueError("Derivative level (der_lvl) needs to be 0, 1, or 2!")
-        loading_bar_length = len(self.beads)
-        print("\tEvaluating beads")
-        print("\t"+"="*loading_bar_length)
-        print("\t", end="", flush=True)
-        for bi, bead in enumerate(self.beads):
-            # If a bead already has a value for a quantity, skip computing
-            if not bead.has_V:
-                bead.energy = self.task_driver.energy
-            if der_lvl >= 1 and not bead.has_grad:
-                bead.gradient = self.task_driver.gradient
-            # Check for der_lvl and whether an exact Hess is known
+        what = ("E", "E, grad", "E, grad, Hess")[der_lvl]
+        progress = ProgressBar(len(self.beads),
+                               f"Evaluating {len(self.beads)} beads ({what})",
+                               transient=transient)
+        # Collect what each bead still needs. A quantity the bead already has
+        #   is not recomputed; an exact Hessian is needed only at der_lvl 2.
+        jobs, targets = [], []
+        for bead in self.beads:
+            request = {"energy": not bead.has_V,
+                       "gradient": der_lvl >= 1 and not bead.has_grad,
+                       "hessian": der_lvl == 2 and not (bead.has_hess and bead.exact_hessian)}
+            if any(request.values()):
+                jobs.append((bead.mol, request))
+                targets.append(bead)
+        # Beads are independent, so they all go to the task driver at once. A
+        #   parallel driver (e.g. ParslTaskDriver) runs them concurrently.
+        #   Beads with nothing to compute count as done from the start.
+        n_cached = len(self.beads) - len(jobs)
+        progress.update(n_cached)
+        if jobs:
+            results = self.task_driver.map_compute(
+                jobs, callback=lambda n_done: progress.update(n_cached + n_done))
+            if len(results) != len(jobs):
+                raise RuntimeError(f"Task driver returned {len(results)} results "
+                                   f"for {len(jobs)} beads.")
+            for bead, (_, request), result in zip(targets, jobs, results):
+                if request["energy"]:
+                    bead.set_energy(result["energy"])
+                if request["gradient"]:
+                    bead.set_gradient(result["gradient"])
+                if request["hessian"]:
+                    bead.set_hessian(result["hessian"])
+        # Hessian bookkeeping. This comes after the results are stored because
+        #   the Hessian update uses each bead's new gradient.
+        for bead in self.beads:
             if der_lvl == 2:
-                if not (bead.has_hess and bead.exact_hessian):
-                    bead.hessian = self.task_driver.hessian
-                    bead.exact_hessian = True
+                bead.exact_hessian = True
             elif update_hess:
-                # Kinda weird but I defined bead.hessian to take a function
-                bead.hessian = lambda mol: bead.update_hessian(mol)
+                bead.set_hessian(bead.update_hessian(bead.mol))
                 bead.exact_hessian = False
             else:
                 bead.exact_hessian = False
-            print("*", end="", flush=True)
-        print("")
+        progress.close()
 
     def double_beads(self) -> None:
         # For each bead pair, add another in the middle by interpolating attributes
@@ -187,7 +271,7 @@ class RingPolymer():
         for bidx in range(1,len(self.beads)):
             new_geom = geom_spline(bidx - 0.5)
             new_hess = hess_spline(bidx - 0.5)
-            newBead = Bead(ref_mol.copy(update={"geometry": new_geom.reshape((natoms,3))}))
+            newBead = Bead(update_molecule(ref_mol, geometry=new_geom.reshape((natoms,3))))
             newBead._hess = new_hess.reshape((3*natoms,3*natoms))
             newBead.has_hess = True
             newBead.exact_hessian = False
@@ -201,7 +285,8 @@ class RingPolymer():
         # Align the structures of the beads by translation and rotation
         for b in range(1,len(self.beads)):
             if self.beads[b].has_data:
-                print(Warning("Aligning beads with computed data will overwrite the computed data."))
+                warnings.warn("Aligning beads with computed data will overwrite the computed data.",
+                              stacklevel=2)
             self.beads[b].mol = self.beads[b].mol.align(
                 self.beads[b-1].mol, atoms_map=True)[0].geometry
             

@@ -1,14 +1,34 @@
 import pathlib
 import numpy as np
+import qcelemental as qcel
 from collections.abc import Callable
-from qcelemental.models.molecule import Molecule
+from qcelemental.models import Molecule
 from .constants import au_to_amu, ref_mass
+from .utils import update_molecule
+
+
+def _write_array_txt(path:pathlib.Path, arr:np.ndarray) -> None:
+    """
+        Byte-identical to np.savetxt(path, arr) for a 1D or 2D float array
+        ('%.18e', space-delimited, one row per line, a 1D array written as a
+        column), but formats the whole array in one operation instead of
+        row by row.
+    """
+    a = np.asarray(arr, dtype=float)
+    if a.ndim == 1:
+        a = a[:, None]
+    row = " ".join(["%.18e"] * a.shape[1]) + "\n"
+    with open(path, "w") as f:
+        f.write((row * a.shape[0]) % tuple(a.ravel()))
 
 class Bead():
     def __init__(self, mol:Molecule) -> None:
         """
-            mol: QCElemental molecule, structures are currently always assuming
-                Cartesian coordinates
+            mol: QCElemental molecule (v1 or v2 model), structures are
+                currently always assuming Cartesian coordinates. The bead
+                stores a copy with fix_com and fix_orientation set, since its
+                gradient and Hessian must be in the frame of its geometry (see
+                utils.fix_frame), and with its own read-only geometry array.
             _V: Energy of mol
             _grad: Gradient of mol in Cartesian coords (3N,) np.array
             _hess: Hessian of mol in Cartesian coords (3N,3N) np.array
@@ -20,7 +40,9 @@ class Bead():
             M: Mass-weighting matrix (3N,3N) np.array
             Minv: Inverse mass-weighting matrix (3N,3N) np.array
         """
-        self._mol = mol
+        self.natoms = len(mol.symbols)
+        self._mol = update_molecule(mol, fix_com=True, fix_orientation=True,
+                                    geometry=self._own_geometry(mol.geometry))
         self._V = None
         self._grad = None
         self._hess = None
@@ -33,19 +55,44 @@ class Bead():
         self.has_hess = False
         self.exact_hessian = False
         self.masses = np.repeat(self.mol.masses, 3) / au_to_amu # 3N Masses in m_e
-        self.natoms = len(self.mol.masses)
         self.M    = np.diag(np.sqrt(self.masses / ref_mass))
         self.Minv = np.diag(np.sqrt(self.masses / ref_mass)**-1)
 
+    def _own_geometry(self, geom:np.ndarray) -> np.ndarray:
+        """
+            geom as the bead's own read-only (natoms, 3) float array, in bohr.
+            Accepts (natoms, 3) or flat (3 * natoms,). The copy means later
+            changes to the caller's array cannot move the bead, and read-only
+            means a geometry change has to go through the mol setter, which
+            clears the energy, gradient, and Hessian.
+        """
+        g = np.array(geom, dtype=float)
+        if g.shape not in ((self.natoms, 3), (3 * self.natoms,)):
+            raise ValueError(f"Geometry of shape {g.shape} does not fit a bead of {self.natoms} "
+                             f"atoms; expected ({self.natoms}, 3) or ({3 * self.natoms},).")
+        g = g.reshape(self.natoms, 3)
+        g.flags.writeable = False
+        return g
+
     def __str__(self) -> str:
-        s = self._mol.to_string("xyz").splitlines()
+        """
+            XYZ text of the bead (Angstrom) with the energy on the comment line.
+
+            Formatted directly rather than through Molecule.to_string("xyz"),
+            which re-validates the molecule on every call and dominated the time
+            spent saving optimization steps. The output is byte-identical to the
+            to_string version: element left-justified in 17 characters, then
+            coordinates as {:>17.12f}, joined by two spaces.
+        """
+        mol = self._mol
+        geom = np.asarray(mol.geometry).reshape(-1, 3) * qcel.constants.bohr2angstroms
+        lines = []
+        for sym, real, xyz in zip(mol.symbols, mol.real, geom):
+            label = sym if real else "@" + sym
+            lines.append(f"{label:17}  {xyz[0]:>17.12f}  {xyz[1]:>17.12f}  {xyz[2]:>17.12f}")
         # Put energy in comment line
-        if self.has_V:
-            s[1] = f"   {self.energy:14.10f}"
-        else:
-            s[1] = f"   {0.0}"
-        s = "\n".join(s)
-        return s
+        comment = f"   {self.energy:14.10f}" if self.has_V else f"   {0.0}"
+        return "\n".join([str(len(lines)), comment] + lines)
 
     def __len__(self) -> int:
         return len(self._mol.geometry.flatten())
@@ -65,15 +112,19 @@ class Bead():
         # Probably shouldn't update beads if nothing has been done
         if not self.has_V or not self.has_grad or not self.has_hess:
             raise AttributeError("Energy, gradient, and/or Hessian has not been evaluated prior to bead update.")
-        self._oldmol = self._mol.copy()
+        new_geom = self._own_geometry(newmol_geom) # Check the shape before changing anything
+        # The mol setter makes a new molecule, so the current one needs no copy
+        self._oldmol = self._mol
         self._oldV = self._V
         self._oldgrad = self._grad
         self._oldhess = self._hess
-        self.mol = newmol_geom
+        self.mol = new_geom
 
     @mol.setter
     def mol(self, newmol_geom:np.ndarray) -> None:
-        self._mol = self._mol.copy(update={"geometry": newmol_geom})
+        # Assigning a geometry (bohr, (natoms, 3) or flat) moves the bead and
+        #   clears its energy, gradient, and Hessian
+        self._mol = update_molecule(self._mol, geometry=self._own_geometry(newmol_geom))
         self.has_V = False
         self.has_grad = False
         self.has_hess = False
@@ -91,7 +142,12 @@ class Bead():
 
     @energy.setter
     def energy(self, energy_fxn:Callable[[Molecule],float]) -> None:
-        self._V = energy_fxn(self.mol)
+        # Assigning a function evaluates it at this bead's geometry
+        self.set_energy(energy_fxn(self.mol))
+
+    def set_energy(self, V:float) -> None:
+        # Store an energy that was already computed for this bead's geometry
+        self._V = V
         self.has_V = True
 
     @property
@@ -103,8 +159,13 @@ class Bead():
 
     @gradient.setter
     def gradient(self, grad_fxn:Callable[[Molecule],np.ndarray]) -> None:
-        g = grad_fxn(self.mol)
-        if len(g.flatten()) != len(self):
+        # Assigning a function evaluates it at this bead's geometry
+        self.set_gradient(grad_fxn(self.mol))
+
+    def set_gradient(self, g:np.ndarray) -> None:
+        # Store a gradient that was already computed for this bead's geometry
+        g = np.asarray(g)
+        if g.size != len(self):
             raise ValueError("Computed gradient length does not match Bead molecule.")
         # Electronic structure programs typically keep the gradient as an (N,3) array.
         #   We want it flat.
@@ -120,8 +181,13 @@ class Bead():
 
     @hessian.setter
     def hessian(self, hess_fxn:Callable[[Molecule],np.ndarray]) -> None:
-        h = hess_fxn(self.mol)
-        if h.shape[0] != len(self) or h.shape[1] != len(self):
+        # Assigning a function evaluates it at this bead's geometry
+        self.set_hessian(hess_fxn(self.mol))
+
+    def set_hessian(self, h:np.ndarray) -> None:
+        # Store a Hessian that was already computed for this bead's geometry
+        h = np.asarray(h)
+        if h.shape != (len(self), len(self)):
             raise ValueError("Computed Hessian length does not match Bead molecule.")
         self._hess = h
         self.has_hess = True
@@ -170,15 +236,28 @@ class Bead():
         H_new = H + phi * Powell + (1.0 - phi) * MS
         return H_new
 
-    def write(self, dir:str, idx:int) -> None:
-        # Save bead and relevant attributes to files in dir
+    def write(self, dir:pathlib.Path, idx:int, xyz:str|None=None) -> None:
+        """
+            Save bead and relevant attributes to files in dir:
+                bead_<idx>.mol   XYZ (Angstrom) with the energy on the comment line
+                bead_<idx>.json  the full molecule as QCSchema JSON: exact
+                                 geometry, isotope masses, charge,
+                                 multiplicity, which XYZ cannot hold
+                bead_<idx>.grad, bead_<idx>.hess   if known
+            xyz: this bead's str(), if the caller already has it (avoids
+                formatting it twice when the same text also goes into
+                all_structs.xyz).
+        """
+        dir = pathlib.Path(dir)
         root = f"bead_{idx}"
         with open(dir / f"{root}.mol", "w") as f:
-            f.write(self.__str__())
+            f.write(self.__str__() if xyz is None else xyz)
+        with open(dir / f"{root}.json", "w") as f:
+            f.write(self._mol.serialize("json"))
         if self.has_grad:
-            np.savetxt(dir / f"{root}.grad", self._grad)
+            _write_array_txt(dir / f"{root}.grad", self._grad)
         if self.has_hess:
-            np.savetxt(dir / f"{root}.hess", self._hess)
+            _write_array_txt(dir / f"{root}.hess", self._hess)
 
 #    def _check_quantity(self, X):
 #        # X is a vector or square matrix with shape 3N or 3Nx3N
